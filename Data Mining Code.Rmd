@@ -1,0 +1,828 @@
+---
+title: "Practical Analysis: Predicting 30 Day Hospital Readmission"
+subtitle: "CMP7206 Data Mining Coursework, Technical Code and Results Only"
+author: "[Student Number:-25196463]"
+date: "`r Sys.Date()`"
+output:
+  word_document:
+    toc: true
+    fig_caption: true
+    reference_docx: custom-reference.docx
+  pdf_document:
+    toc: true
+    fig_caption: true
+bibliography: references.bib
+csl: harvard-cite-them-right.csl
+---
+
+<!-- This file contains ONLY the practical R code, tables, and figures.
+The actual written report (Introduction, Literature Review, Critical
+Reflection, Conclusions, References) is written separately in LaTeX,
+in Overleaf. See main.tex. Copy specific numbers, tables, and figures
+from the output of this file into that report as evidence. -->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 7, fig.height = 4.5,
+                       autodep = TRUE)
+knitr::dep_auto()
+
+library(tidyverse)
+library(caret)
+library(randomForest)
+library(pROC)
+library(e1071)
+library(smotefamily)
+library(knitr)
+# library(xgboost)  # install.packages("xgboost") on your own machine
+```
+
+<!-- NOTE ON ANONYMOUS MARKING: the brief requires this report be marked
+anonymously, student number only, no names. Replace the author field above
+and check your final cover sheet before submission. -->
+
+<!-- NOTE: the report rubric table (LO1 20%, LO2 40%, LO3 30%) sums to 90%,
+not 100%. This was flagged to the module leader early in the project.
+Confirm this has been resolved before submission. -->
+
+<!-- ============================================================ -->
+# 2. The Dataset
+
+```{r load-data}
+df <- read.csv("diabetic_data.csv", stringsAsFactors = FALSE,
+                na.strings = c("?", "NA", ""))
+
+cat("Rows:", nrow(df), " Columns:", ncol(df), "\n")
+cat("Unique patients:", length(unique(df$patient_nbr)), "\n")
+```
+
+The Diabetes 130-US Hospitals dataset [@strack2014impact] contains
+101,766 inpatient encounters from 130 US hospitals and integrated
+delivery networks, collected between 1999 and 2008. It was originally
+created to study the relationship between HbA1c testing and early
+hospital readmission, and has since been used in a substantial body of
+published research, including a study using this exact dataset published
+as recently as this year [@seth2025predicting]. The dataset includes
+patient demographics, admission and discharge details, laboratory
+results, medications, and diagnosis codes.
+
+Note: R's `read.csv()` converts hyphens in column names to dots
+automatically (e.g. `glyburide-metformin` becomes `glyburide.metformin`).
+This is expected, not a bug.
+
+<!-- ============================================================ -->
+# 3. Exploratory Data Analysis
+
+## 3.1 Target variable
+
+```{r target-distribution}
+table(df$readmitted)
+round(prop.table(table(df$readmitted)) * 100, 2)
+
+ggplot(df, aes(x = readmitted, fill = readmitted)) +
+  geom_bar() +
+  labs(title = "Distribution of Readmission Outcome", x = "Readmitted", y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Only 11.16% of encounters result in a readmission within 30 days, the
+outcome this report predicts. This class imbalance shapes every later
+methodological decision in this report, including our choice to apply
+SMOTE and our decision to tune classification thresholds rather than
+assume a default cutoff.
+
+## 3.2 Missing data
+
+```{r missing-values}
+missing_summary <- df %>%
+  summarise(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") %>%
+  filter(n_missing > 0) %>%
+  mutate(pct_missing = round(n_missing / nrow(df) * 100, 2)) %>%
+  arrange(desc(n_missing))
+
+missing_summary
+
+ggplot(missing_summary, aes(x = reorder(column, n_missing), y = pct_missing)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Percentage Missing by Column", x = "", y = "Percent missing") +
+  theme_minimal()
+```
+
+`weight` is missing for 96.86% of encounters and is dropped entirely in
+preprocessing (Section 4), there is not enough real information in that
+column to justify imputation. `medical_specialty` (49.08% missing) and
+`payer_code` (39.56% missing) are recoded to an explicit "Unknown"
+category rather than dropped, to preserve sample size.
+
+## 3.3 Patient-level duplication
+
+```{r patient-duplication}
+encounter_counts <- df %>% count(patient_nbr, name = "n_encounters")
+sum(encounter_counts$n_encounters > 1)
+max(encounter_counts$n_encounters)
+```
+
+Roughly 30% of encounters belong to a patient who appears more than once
+in this dataset, one patient appears 40 times. This is the direct
+justification for the group-based splitting used throughout Sections 5
+and 6: without it, the same patient could appear in both training and
+test data, letting a model partly memorise patients rather than
+generalise.
+
+## 3.4 Discharge disposition: death and hospice cases
+
+```{r death-hospice-check}
+death_hospice_codes <- c(11, 13, 14, 19, 20, 21)
+
+df <- df %>%
+  mutate(died_or_hospice = discharge_disposition_id %in% death_hospice_codes,
+         readmit_30 = ifelse(readmitted == "<30", 1, 0))
+
+df %>%
+  group_by(died_or_hospice) %>%
+  summarise(n = n(), readmit_rate = round(mean(readmit_30), 4))
+```
+
+This is an original finding from our own data inspection, not something
+drawn from the literature reviewed for this project. Patients discharged
+to hospice or who died during their stay (2.4% of encounters) show a
+readmission rate of only 1.8%, compared to 11.4% elsewhere, for the
+straightforward reason that a deceased patient cannot be meaningfully
+readmitted. We exclude these encounters entirely in preprocessing
+(Section 4), since including them would artificially deflate the measured
+readmission rate for reasons unrelated to clinical risk.
+
+## 3.5 A finding worth investigating further: HbA1c testing
+
+```{r a1c-check}
+df %>%
+  group_by(A1Cresult) %>%
+  summarise(n = n(), readmit_rate = round(mean(readmit_30), 4))
+```
+
+The literature [@strack2014impact; @liu2024comparison] associates HbA1c
+testing and higher results with readmission risk. Our own univariate
+check does not show a clean pattern: untested patients show a slightly
+higher raw readmission rate (11.4%) than any tested group (9.7% to
+10.0%). This does not mean the literature is wrong, the relationship may
+only emerge once other variables are controlled for in a multivariate
+model, which is exactly what our classification models do. We treat this
+as an open question worth flagging honestly rather than repeating the
+literature's claim unexamined.
+
+## 3.6 A predictor that clearly matters: prior inpatient visits
+
+```{r service-utilisation-check}
+df %>%
+  group_by(number_inpatient) %>%
+  summarise(n = n(), readmit_rate = round(mean(readmit_30), 4)) %>%
+  head(8)
+```
+
+This shows a clean, strong, monotonic relationship: readmission risk
+rises from 8.4% at zero prior inpatient visits to over 35% at seven or
+more. This directly motivated engineering a "service utilisation" feature
+in preprocessing (Section 4).
+
+<!-- ============================================================ -->
+# 4. Preprocessing
+
+```{r preprocessing}
+df_clean <- df %>%
+  select(-weight, -examide, -citoglipton) %>%
+  filter(!died_or_hospice) %>%
+  mutate(
+    race = ifelse(is.na(race), "Unknown", race),
+    payer_code = ifelse(is.na(payer_code), "Unknown", payer_code),
+    medical_specialty = ifelse(is.na(medical_specialty), "Unknown", medical_specialty),
+    gender = ifelse(gender == "Unknown/Invalid", "Unknown", gender),
+    A1Cresult_clean = case_when(
+      is.na(A1Cresult) ~ "NotTested",
+      A1Cresult == ">7" ~ "Over7",
+      A1Cresult == ">8" ~ "Over8",
+      A1Cresult == "Norm" ~ "Norm",
+      TRUE ~ "NotTested"
+    ),
+    # NEW: cleaning max_glu_serum the same way as A1Cresult, same reasoning,
+    # ">" characters break formula parsing downstream if left in category names
+    max_glu_serum_clean = case_when(
+      is.na(max_glu_serum) ~ "NotTested",
+      max_glu_serum == ">200" ~ "Over200",
+      max_glu_serum == ">300" ~ "Over300",
+      max_glu_serum == "Norm" ~ "Norm",
+      TRUE ~ "NotTested"
+    ),
+    # NEW: admission_type_id, discharge_disposition_id, admission_source_id
+    # are numeric-looking codes but are actually categories (e.g. 1 = emergency
+    # admission, 2 = urgent, 3 = elective), not a continuous scale, converting
+    # to factor rather than leaving as numeric, this is standard practice for
+    # this dataset and mirrors how it is treated in the literature reviewed
+    admission_type_id = as.character(admission_type_id),
+    discharge_disposition_id_clean = as.character(discharge_disposition_id),
+    admission_source_id = as.character(admission_source_id)
+  ) %>%
+  mutate(age_numeric = case_when(
+    age == "[0-10)"   ~ 5,
+    age == "[10-20)"  ~ 15,
+    age == "[20-30)"  ~ 25,
+    age == "[30-40)"  ~ 35,
+    age == "[40-50)"  ~ 45,
+    age == "[50-60)"  ~ 55,
+    age == "[60-70)"  ~ 65,
+    age == "[70-80)"  ~ 75,
+    age == "[80-90)"  ~ 85,
+    age == "[90-100)" ~ 95,
+    TRUE ~ NA_real_
+  )) %>%
+  mutate(service_utilisation = number_outpatient + number_emergency + number_inpatient) %>%
+  mutate(readmitted_30 = factor(readmit_30, levels = c(0, 1), labels = c("No", "Yes")))
+
+dim(df_clean)
+```
+
+```{r icd9-grouping}
+group_icd9 <- function(code) {
+  code_num <- suppressWarnings(as.numeric(code))
+  dplyr::case_when(
+    is.na(code_num) & grepl("^V", code) ~ "Supplementary",
+    is.na(code_num) & grepl("^E", code) ~ "External",
+    is.na(code_num) ~ "Unknown",
+    code_num >= 250 & code_num < 251 ~ "Diabetes",
+    code_num >= 390 & code_num <= 459 ~ "Circulatory",
+    code_num >= 460 & code_num <= 519 ~ "Respiratory",
+    code_num >= 520 & code_num <= 579 ~ "Digestive",
+    code_num >= 580 & code_num <= 629 ~ "Genitourinary",
+    code_num >= 710 & code_num <= 739 ~ "Musculoskeletal",
+    code_num >= 800 & code_num <= 999 ~ "Injury",
+    code_num >= 140 & code_num <= 239 ~ "Neoplasms",
+    TRUE ~ "Other"
+  )
+}
+
+df_clean <- df_clean %>%
+  mutate(diag_1_group = group_icd9(diag_1),
+         diag_2_group = group_icd9(diag_2),
+         diag_3_group = group_icd9(diag_3))
+
+table(df_clean$diag_1_group)
+```
+
+This groups 717 raw `diag_1` codes down to 9 clinically meaningful
+categories, small enough to safely one-hot encode. Circulatory conditions
+are the largest category, unsurprising given how common cardiovascular
+comorbidity is among diabetic patients.
+
+```{r fix-factor-levels}
+# Setting factor levels here, on the full dataset, before any train/test
+# split, guarantees that one-hot encoding later produces identical dummy
+# columns whichever subset of data it is applied to, even for rare
+# categories that might be entirely absent from one particular split.
+df_clean <- df_clean %>%
+  mutate(
+    race = factor(race),
+    gender = factor(gender),
+    A1Cresult_clean = factor(A1Cresult_clean),
+    insulin = factor(insulin),
+    metformin = factor(metformin),
+    diag_1_group = factor(diag_1_group),
+    max_glu_serum_clean = factor(max_glu_serum_clean),
+    admission_type_id = factor(admission_type_id),
+    discharge_disposition_id_clean = factor(discharge_disposition_id_clean),
+    admission_source_id = factor(admission_source_id),
+    change = factor(change),
+    diabetesMed = factor(diabetesMed)
+  )
+```
+
+```{r check-medication-variance}
+# TODO before trusting this: confirm metformin still shows real variance in
+# your own run, not just the ~97 percent "No" pattern seen in most other
+# medication columns during earlier exploration. If any newly added column
+# below shows one category above roughly 99 percent of rows, it is
+# contributing little and can be dropped from predictor_vars without a
+# meaningful loss.
+table(df_clean$metformin)
+table(df_clean$change)
+table(df_clean$diabetesMed)
+```
+
+<!-- ============================================================ -->
+# 5. Modelling
+
+## 5.1 Train/test split (patient-grouped, illustrative single split)
+
+```{r train-test-split}
+set.seed(42)
+
+predictor_vars <- c("age_numeric", "time_in_hospital", "num_lab_procedures", "num_procedures",
+                     "num_medications", "service_utilisation", "number_diagnoses",
+                     "race", "gender", "A1Cresult_clean", "insulin", "diag_1_group",
+                     "metformin", "max_glu_serum_clean", "admission_type_id",
+                     "discharge_disposition_id_clean", "admission_source_id",
+                     "change", "diabetesMed")
+numeric_cols <- c("age_numeric", "time_in_hospital", "num_lab_procedures", "num_procedures",
+                   "num_medications", "service_utilisation", "number_diagnoses")
+
+to_dummy_matrix <- function(data) {
+  as.data.frame(model.matrix(~ . - 1, data = data[, predictor_vars]))
+}
+
+patient_ids <- unique(df_clean$patient_nbr)
+train_patients <- sample(patient_ids, size = 0.8 * length(patient_ids))
+
+train_data <- df_clean %>% filter(patient_nbr %in% train_patients)
+test_data  <- df_clean %>% filter(!patient_nbr %in% train_patients)
+
+cat("Train encounters:", nrow(train_data), " Test encounters:", nrow(test_data), "\n")
+```
+
+This single 80/20 split is used in this section purely to produce
+illustrative diagnostics: an ROC curve, confusion matrices, and a
+variable importance plot, that are easier to inspect from one run than
+from five. The robust performance estimates for this report come from the
+5-fold group cross-validation in Section 6, not from this single split;
+a single split alone cannot indicate how much these results would vary
+with a different random seed.
+
+## 5.2 Hyperparameter tuning
+
+Rather than using default settings, we tune the two most sensitive
+hyperparameters: Random Forest's `mtry` and XGBoost's boosting rounds.
+Tuning is performed once, on this illustrative split, and the resulting
+values are then held fixed across every fold of the cross-validation in
+Section 6, a standard, defensible simplification of full nested
+cross-validation given the runtime cost of this dataset.
+
+```{r smote-for-tuning, cache=TRUE}
+train_matrix_full <- to_dummy_matrix(train_data)
+smote_target <- train_data$readmitted_30
+
+set.seed(42)
+smote_result <- SMOTE(X = train_matrix_full, target = smote_target, K = 5, dup_size = 0)
+
+train_data_smote <- smote_result$data
+names(train_data_smote)[ncol(train_data_smote)] <- "readmitted_30"
+train_data_smote$readmitted_30 <- factor(train_data_smote$readmitted_30, levels = c("No", "Yes"))
+
+dummy_cols <- setdiff(names(train_data_smote), c(numeric_cols, "readmitted_30"))
+train_data_smote[dummy_cols] <- lapply(train_data_smote[dummy_cols], round)
+
+table(train_data_smote$readmitted_30)
+```
+
+Note: SMOTE [@chawla2002smote] is applied only to `train_data`, never to
+`test_data`, and categorical predictors are one-hot encoded first since SMOTE requires
+purely numeric input. The resulting synthetic dummy values are rounded
+back to clean 0/1, a known limitation of applying standard SMOTE to mixed
+numeric/categorical data, discussed further in Section 7.
+
+```{r smote-balance-chart}
+before_after <- data.frame(
+  Stage = factor(rep(c("Before SMOTE", "After SMOTE"), each = 2),
+                 levels = c("Before SMOTE", "After SMOTE")),
+  Class = rep(c("No", "Yes"), 2),
+  Count = c(sum(train_data$readmitted_30 == "No"), sum(train_data$readmitted_30 == "Yes"),
+            sum(train_data_smote$readmitted_30 == "No"), sum(train_data_smote$readmitted_30 == "Yes"))
+)
+
+ggplot(before_after, aes(x = Stage, y = Count, fill = Class)) +
+  geom_col(position = "dodge") +
+  labs(title = "Class Balance Before and After SMOTE (Training Data Only)", x = "", y = "Encounters") +
+  theme_minimal()
+```
+
+```{r rf-tuning, cache=TRUE, results='hide'}
+lr_formula <- readmitted_30 ~ .
+
+x_tune <- train_data_smote[, setdiff(names(train_data_smote), "readmitted_30")]
+y_tune <- train_data_smote$readmitted_30
+
+set.seed(42)
+rf_tune <- tuneRF(x_tune, y_tune, ntreeTry = 75, stepFactor = 1.5,
+                   improve = 0.01, trace = FALSE, plot = FALSE)
+
+best_mtry <- rf_tune[which.min(rf_tune[, "OOBError"]), "mtry"]
+```
+
+```{r rf-tuning-result}
+cat("Best mtry selected:", best_mtry, "\n")
+```
+
+```{r rf-nodesize-tuning, cache=TRUE, results='hide'}
+# Quick nodesize search, alongside the mtry search above. nodesize controls
+# how small a terminal node can be, smaller values let trees grow deeper
+# and fit more detail, at higher risk of overfitting.
+nodesize_candidates <- c(1, 5, 10)
+nodesize_oob <- sapply(nodesize_candidates, function(ns) {
+  set.seed(42)
+  fit <- randomForest(lr_formula, data = train_data_smote, ntree = 100,
+                       mtry = best_mtry, nodesize = ns)
+  fit$err.rate[nrow(fit$err.rate), "OOB"]
+})
+best_nodesize <- nodesize_candidates[which.min(nodesize_oob)]
+```
+
+```{r rf-nodesize-result}
+cat("Nodesize OOB errors tried:", paste(nodesize_candidates, "->", round(nodesize_oob, 4), collapse = "  "), "\n")
+cat("Best nodesize selected:", best_nodesize, "\n")
+```
+
+```{r xgb-tuning}
+library(xgboost)
+
+xgb_train_matrix <- as.matrix(train_data_smote[, setdiff(names(train_data_smote), "readmitted_30")])
+xgb_train_label_numeric <- as.numeric(train_data_smote$readmitted_30) - 1
+dtrain <- xgb.DMatrix(data = xgb_train_matrix, label = xgb_train_label_numeric)
+
+set.seed(42)
+xgb_cv_fit <- tryCatch({
+  # Current xgboost interface (xgb.params() introduced recently)
+  xgb.cv(
+    data = dtrain, nrounds = 200,
+    params = xgb.params(max_depth = 6, eta = 0.1, objective = "binary:logistic"),
+    nfold = 5, metrics = list("auc"), early_stopping_rounds = 15, verbose = 0
+  )
+}, error = function(e) {
+  # Fallback for older xgboost versions without xgb.params()
+  xgb.cv(
+    data = dtrain, nrounds = 200,
+    params = list(max_depth = 6, eta = 0.1, objective = "binary:logistic"),
+    nfold = 5, metrics = list("auc"), early_stopping_rounds = 15, verbose = 0
+  )
+})
+
+# best_iteration is not reliably populated across all xgboost versions,
+# this is exactly what just failed. Computing it directly from
+# evaluation_log instead is more robust, that field has been stable
+# across xgboost versions for much longer than best_iteration has.
+best_nrounds <- tryCatch({
+  bi <- xgb_cv_fit$best_iteration
+  if (is.null(bi) || length(bi) == 0 || is.na(bi)) stop("best_iteration empty")
+  bi
+}, error = function(e) {
+  eval_log <- xgb_cv_fit$evaluation_log
+  auc_col <- grep("test.*auc.*mean", names(eval_log), value = TRUE, ignore.case = TRUE)[1]
+  if (is.na(auc_col)) {
+    cat("Warning: could not locate AUC column in evaluation_log, using nrounds = 100 as a safe fallback.\n")
+    return(100)
+  }
+  eval_log$iter[which.max(eval_log[[auc_col]])]
+})
+
+cat("Best nrounds found via 5-fold CV with early stopping:", best_nrounds, "\n")
+```
+
+Table 2 summarises the final hyperparameters used for every model, and
+whether each was tuned or set from literature-informed defaults.
+
+```{r hyperparam-table, echo=FALSE}
+hyperparam_table <- data.frame(
+  Model = c("Logistic Regression", "Random Forest", "XGBoost", "Naive Bayes"),
+  `Key Hyperparameters` = c(
+    "None (no regularisation applied)",
+    paste0("ntree = 200, mtry = ", best_mtry, ", nodesize = ", best_nodesize),
+    paste0("nrounds = ", best_nrounds, ", max_depth = 6, eta = 0.1"),
+    "None (Gaussian likelihood assumed for numeric features)"
+  ),
+  `Tuning Method` = c(
+    "Not applicable",
+    "tuneRF (mtry) + OOB grid search (nodesize), Section 5.2",
+    "xgb.cv, 5-fold CV with early stopping (Section 5.2)",
+    "Not applicable"
+  ),
+  check.names = FALSE
+)
+kable(hyperparam_table, caption = "Table 1: Model hyperparameters used")
+```
+
+## 5.3 Logistic Regression (interpretable baseline)
+
+```{r logistic-regression, results='hide'}
+lr_model <- glm(lr_formula, data = train_data_smote, family = binomial)
+summary(lr_model)
+```
+
+```{r lr-coefficient-plot, fig.width=7, fig.height=5}
+lr_coefs <- summary(lr_model)$coefficients
+coef_df <- data.frame(
+  term = rownames(lr_coefs),
+  estimate = lr_coefs[, "Estimate"],
+  std_error = lr_coefs[, "Std. Error"]
+)
+coef_df <- coef_df[coef_df$term != "(Intercept)", ]
+
+# Terms with very large standard errors indicate near-perfect separation,
+# typically from rare categories, and are excluded from the plot since
+# their estimates are numerically unstable rather than meaningful.
+n_unstable <- sum(coef_df$std_error >= 2)
+coef_df <- coef_df[coef_df$std_error < 2, ]
+coef_df <- coef_df[order(abs(coef_df$estimate), decreasing = TRUE), ][1:15, ]
+
+ggplot(coef_df, aes(x = reorder(term, estimate), y = estimate)) +
+  geom_col(aes(fill = estimate > 0)) +
+  geom_errorbar(aes(ymin = estimate - std_error, ymax = estimate + std_error), width = 0.3) +
+  coord_flip() +
+  labs(title = "Logistic Regression: Top 15 Coefficients by Magnitude",
+       subtitle = paste0(n_unstable, " unstable term(s) excluded, see note below"),
+       x = "", y = "Coefficient (log-odds)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Two terms (a rare diagnosis category and an unrecorded gender value) showed
+standard errors above 2, a signature of near-perfect separation caused by
+very few observations in that category. These are excluded from the plot
+above as numerically unstable rather than substantively meaningful, and
+are reported here rather than silently dropped.
+
+## 5.4 Random Forest
+
+Note: this trains on 32 predictor columns across roughly 133,000
+SMOTE-balanced rows. This can genuinely take several minutes, this is
+expected, not a sign that R has frozen. `mtry` and `nodesize` are both
+set to the values tuned in Section 5.2 rather than left at defaults.
+
+```{r random-forest, cache=TRUE}
+rf_model <- randomForest(lr_formula, data = train_data_smote, ntree = 200,
+                          mtry = best_mtry, nodesize = best_nodesize, importance = TRUE)
+print(rf_model)
+```
+
+```{r random-forest-importance, fig.width=7.5, fig.height=6}
+# Replaces varImpPlot(): with ~32 predictor columns, varImpPlot's default
+# two-panel layout has no room for the labels and they overlap. Showing
+# the top 15 variables per metric as separate ggplot charts (same style
+# as the LR and XGBoost importance plots above) keeps this readable.
+rf_imp <- as.data.frame(importance(rf_model))
+rf_imp$Feature <- rownames(rf_imp)
+
+rf_imp_acc <- rf_imp %>% arrange(desc(MeanDecreaseAccuracy)) %>% head(15)
+rf_imp_gini <- rf_imp %>% arrange(desc(MeanDecreaseGini)) %>% head(15)
+
+ggplot(rf_imp_acc, aes(x = reorder(Feature, MeanDecreaseAccuracy), y = MeanDecreaseAccuracy)) +
+  geom_col(fill = "#1b9e77") +
+  coord_flip() +
+  labs(title = "Random Forest: Top 15 Features by Mean Decrease Accuracy",
+       x = "", y = "Mean Decrease Accuracy") +
+  theme_minimal(base_size = 12)
+
+ggplot(rf_imp_gini, aes(x = reorder(Feature, MeanDecreaseGini), y = MeanDecreaseGini)) +
+  geom_col(fill = "#d95f02") +
+  coord_flip() +
+  labs(title = "Random Forest: Top 15 Features by Mean Decrease Gini",
+       x = "", y = "Mean Decrease Gini") +
+  theme_minimal(base_size = 12)
+```
+
+## 5.5 XGBoost
+
+```{r xgboost, cache=TRUE}
+library(xgboost)
+
+train_matrix <- model.matrix(lr_formula, data = train_data_smote)[, -1]
+train_label  <- train_data_smote$readmitted_30  # factor with 2 levels: "No", "Yes"
+
+# Passing y as a 2-level factor makes xgboost auto-select binary:logistic.
+# nrounds now comes from the Section 5.2 tuning chunk, not a hardcoded guess.
+xgb_model <- xgboost(x = train_matrix, y = train_label,
+                      nrounds = best_nrounds, max_depth = 6, eta = 0.1, verbose = 0)
+```
+
+```{r xgb-importance, fig.width=7, fig.height=5}
+xgb_imp <- xgb.importance(model = xgb_model)
+xgb_imp_top <- head(xgb_imp, 15)
+
+ggplot(xgb_imp_top, aes(x = reorder(Feature, Gain), y = Gain)) +
+  geom_col(fill = "#e7298a") +
+  coord_flip() +
+  labs(title = "XGBoost: Top 15 Features by Gain",
+       x = "", y = "Gain (contribution to model accuracy)") +
+  theme_minimal()
+```
+
+## 5.6 Naive Bayes (deliberate negative control)
+
+```{r naive-bayes, cache=TRUE}
+nb_model <- naiveBayes(lr_formula, data = train_data_smote)
+```
+
+Liu et al. [@liu2024comparison] found Naive Bayes collapses on this
+dataset (F1 = 0.03) because its independence assumption breaks down with
+correlated clinical features. We include it deliberately as a negative
+control, and report in Section 7 whether adding correlated categorical
+predictors made this collapse worse, which is exactly what our own
+results show.
+
+<!-- ============================================================ -->
+# 6. Validation
+
+## 6.1 Illustrative validation (single split)
+
+```{r validation-metrics}
+test_matrix_df <- to_dummy_matrix(test_data)
+test_target <- test_data$readmitted_30
+
+predict_and_evaluate <- function(model, test_predictors, test_target, model_name, type = "response") {
+  if (type == "response") {
+    probs <- predict(model, newdata = test_predictors, type = "response")
+  } else if (type == "rf") {
+    probs <- predict(model, newdata = test_predictors, type = "prob")[, "Yes"]
+  } else if (type == "nb") {
+    probs <- predict(model, newdata = test_predictors, type = "raw")[, "Yes"]
+  } else if (type == "xgb") {
+    probs <- predict(model, as.matrix(test_predictors))
+  }
+
+  roc_obj <- roc(response = test_target, predictor = probs, levels = c("No", "Yes"), quiet = TRUE)
+
+  preds_default <- factor(ifelse(probs > 0.5, "Yes", "No"), levels = c("No", "Yes"))
+  cm_default <- confusionMatrix(preds_default, test_target, positive = "Yes", mode = "everything")
+
+  best_coords <- coords(roc_obj, "best", best.method = "youden", ret = "threshold")
+  tuned_threshold <- as.numeric(best_coords$threshold[1])
+
+  preds_tuned <- factor(ifelse(probs > tuned_threshold, "Yes", "No"), levels = c("No", "Yes"))
+  cm_tuned <- confusionMatrix(preds_tuned, test_target, positive = "Yes", mode = "everything")
+
+  invisible(list(model_name = model_name, roc = roc_obj, auc = as.numeric(auc(roc_obj)),
+                  cm_default = cm_default, cm_tuned = cm_tuned,
+                  tuned_threshold = tuned_threshold))
+}
+
+lr_results  <- predict_and_evaluate(lr_model, test_matrix_df, test_target, "Logistic Regression", type = "response")
+rf_results  <- predict_and_evaluate(rf_model, test_matrix_df, test_target, "Random Forest", type = "rf")
+nb_results  <- predict_and_evaluate(nb_model, test_matrix_df, test_target, "Naive Bayes", type = "nb")
+xgb_results <- predict_and_evaluate(xgb_model, test_matrix_df, test_target, "XGBoost", type = "xgb")
+```
+
+```{r summary-table}
+all_results <- list(lr_results, rf_results, nb_results, xgb_results)
+
+summary_table <- do.call(rbind, lapply(all_results, function(r) {
+  data.frame(
+    Model = r$model_name,
+    AUROC = round(r$auc, 4),
+    F1_default = round(as.numeric(r$cm_default$byClass["F1"]), 4),
+    F1_tuned = round(as.numeric(r$cm_tuned$byClass["F1"]), 4),
+    Precision_tuned = round(as.numeric(r$cm_tuned$byClass["Precision"]), 4),
+    Recall_tuned = round(as.numeric(r$cm_tuned$byClass["Recall"]), 4),
+    Tuned_threshold = round(r$tuned_threshold, 4)
+  )
+}))
+
+kable(summary_table, caption = "Table 2: Model comparison, default vs tuned threshold (illustrative single split)", row.names = FALSE)
+```
+
+```{r confusion-matrix-tables, results='asis'}
+table_n <- 3
+for (r in all_results) {
+  cat("\n\n**", r$model_name, ", confusion matrix at tuned threshold**\n\n", sep = "")
+  print(kable(r$cm_tuned$table, caption = paste0("Table ", table_n, ": ", r$model_name, " confusion matrix")))
+  table_n <- table_n + 1
+}
+```
+
+Report F1 at the tuned threshold as the primary comparison point, not the
+default 0.5 cutoff. Compare results explicitly against Liu, Sue and Wu
+[@liu2024comparison]: if the ranking still differs from theirs after
+tuning, that is a legitimate, discussable finding, not something to hide.
+
+## 6.2 ROC curve comparison
+
+```{r roc-comparison, fig.width=6.5, fig.height=5.5}
+plot(lr_results$roc, col = "#1b9e77", lwd = 2,
+     main = "ROC Curves: All Models (Illustrative Test Split)")
+plot(rf_results$roc, col = "#d95f02", lwd = 2, add = TRUE)
+plot(nb_results$roc, col = "#7570b3", lwd = 2, add = TRUE)
+plot(xgb_results$roc, col = "#e7298a", lwd = 2, add = TRUE)
+legend("bottomright",
+       legend = c(paste0("Logistic Regression (AUC=", round(lr_results$auc, 3), ")"),
+                  paste0("Random Forest (AUC=", round(rf_results$auc, 3), ")"),
+                  paste0("Naive Bayes (AUC=", round(nb_results$auc, 3), ")"),
+                  paste0("XGBoost (AUC=", round(xgb_results$auc, 3), ")")),
+       col = c("#1b9e77", "#d95f02", "#7570b3", "#e7298a"), lwd = 2, cex = 0.8)
+```
+
+## 6.3 Robust validation: 5-fold group cross-validation
+
+Section 6.1 used a single 80/20 split. A single split cannot show how much
+these results would change with a different random partition of patients.
+This section addresses that directly with proper group-based 5-fold
+cross-validation, using the hyperparameters tuned in Section 5.2 held
+fixed across every fold.
+
+Note: this loop trains all four models five times over. Expect this to
+take significantly longer than any previous chunk, potentially 15 to 30
+minutes depending on your machine, since Random Forest alone was already
+measured taking several minutes per run in Section 5.4. Run this chunk
+when you have time to let it finish uninterrupted.
+
+```{r cross-validation-loop, cache=TRUE}
+set.seed(42)
+cv_folds <- groupKFold(df_clean$patient_nbr, k = 5)
+
+fold_results <- list()
+
+for (fold_i in seq_along(cv_folds)) {
+  train_idx <- cv_folds[[fold_i]]
+  train_fold <- df_clean[train_idx, ]
+  test_fold  <- df_clean[-train_idx, ]
+
+  train_matrix_fold <- to_dummy_matrix(train_fold)
+  smote_target_fold <- train_fold$readmitted_30
+
+  set.seed(42)
+  smote_fold <- SMOTE(X = train_matrix_fold, target = smote_target_fold, K = 5, dup_size = 0)
+  train_smote_fold <- smote_fold$data
+  names(train_smote_fold)[ncol(train_smote_fold)] <- "readmitted_30"
+  train_smote_fold$readmitted_30 <- factor(train_smote_fold$readmitted_30, levels = c("No", "Yes"))
+  dummy_cols_fold <- setdiff(names(train_smote_fold), c(numeric_cols, "readmitted_30"))
+  train_smote_fold[dummy_cols_fold] <- lapply(train_smote_fold[dummy_cols_fold], round)
+
+  test_matrix_fold <- to_dummy_matrix(test_fold)
+  test_target_fold <- test_fold$readmitted_30
+
+  fold_formula <- readmitted_30 ~ .
+
+  lr_fold <- glm(fold_formula, data = train_smote_fold, family = binomial)
+  rf_fold <- randomForest(fold_formula, data = train_smote_fold, ntree = 200,
+                           mtry = best_mtry, nodesize = best_nodesize)
+  nb_fold <- naiveBayes(fold_formula, data = train_smote_fold)
+
+  xgb_train_matrix_fold <- model.matrix(fold_formula, data = train_smote_fold)[, -1]
+  xgb_train_label_fold <- train_smote_fold$readmitted_30
+  xgb_fold <- xgboost(x = xgb_train_matrix_fold, y = xgb_train_label_fold,
+                       nrounds = best_nrounds, max_depth = 6, eta = 0.1, verbose = 0)
+
+  fold_models <- list(
+    list(m = lr_fold,  name = "Logistic Regression", type = "response"),
+    list(m = rf_fold,  name = "Random Forest",       type = "rf"),
+    list(m = nb_fold,  name = "Naive Bayes",          type = "nb"),
+    list(m = xgb_fold, name = "XGBoost",              type = "xgb")
+  )
+
+  for (mi in fold_models) {
+    if (mi$type == "response") {
+      probs <- predict(mi$m, newdata = test_matrix_fold, type = "response")
+    } else if (mi$type == "rf") {
+      probs <- predict(mi$m, newdata = test_matrix_fold, type = "prob")[, "Yes"]
+    } else if (mi$type == "nb") {
+      probs <- predict(mi$m, newdata = test_matrix_fold, type = "raw")[, "Yes"]
+    } else if (mi$type == "xgb") {
+      probs <- predict(mi$m, as.matrix(test_matrix_fold))
+    }
+
+    roc_fold <- roc(response = test_target_fold, predictor = probs, levels = c("No", "Yes"), quiet = TRUE)
+    thresh_fold <- as.numeric(coords(roc_fold, "best", best.method = "youden", ret = "threshold")$threshold[1])
+    preds_fold <- factor(ifelse(probs > thresh_fold, "Yes", "No"), levels = c("No", "Yes"))
+    cm_fold <- confusionMatrix(preds_fold, test_target_fold, positive = "Yes", mode = "everything")
+
+    fold_results[[length(fold_results) + 1]] <- data.frame(
+      fold = fold_i, model = mi$name,
+      auroc = as.numeric(auc(roc_fold)),
+      f1_tuned = as.numeric(cm_fold$byClass["F1"]),
+      threshold = thresh_fold
+    )
+  }
+  cat("Fold", fold_i, "complete\n")
+}
+
+cv_results_df <- do.call(rbind, fold_results)
+kable(cv_results_df, caption = "Table 7: Per-fold results across all 5 folds")
+```
+
+```{r cv-aggregate}
+cv_summary <- cv_results_df %>%
+  group_by(model) %>%
+  summarise(
+    mean_AUROC = round(mean(auroc), 4),
+    sd_AUROC = round(sd(auroc), 4),
+    mean_F1_tuned = round(mean(f1_tuned), 4),
+    sd_F1_tuned = round(sd(f1_tuned), 4)
+  )
+
+kable(cv_summary, caption = "Table 8: 5-fold cross-validation summary (mean and standard deviation across folds)")
+
+ggplot(cv_results_df, aes(x = model, y = auroc, fill = model)) +
+  geom_boxplot() +
+  labs(title = "AUROC Across 5 Cross-Validation Folds", x = "", y = "AUROC") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+This cross-validated summary, not the single-split results in Section
+6.1, should be treated as this report's primary evidence of model
+performance, since it reflects variation across five different patient
+groupings rather than one arbitrary split.
+
+<!-- ============================================================ -->
+# Note on This Document
+
+This file contains the practical R code, tables, and figures only. It
+does not contain the Introduction, Literature Review, Critical
+Reflection, or Conclusions, those are written separately, directly in
+LaTeX, in the accompanying `main.tex` file for Overleaf. When writing
+that report, copy the specific numbers, table values, and figure images
+produced by knitting this file across as your evidence.
